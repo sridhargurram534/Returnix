@@ -36,4 +36,4 @@ Issue checks follow member-type loan periods and limits, overdue status, and the
 
 Seed records are demonstration data. Member and book list/add flows are connected. Staff authentication, outbound reminders, phone calls, photo-based damage review, and live AI tool calling are not connected yet.
 
-The 500 reference records were downloaded into `seed_catalog.json` from the [Open Library Search API](https://openlibrary.org/dev/docs/api/search). The 200 member profiles are synthetic demo records and do not represent real people.
+The 500 reference records were downloaded into `seed_catalog.json` from the [Open Library Search API](https://openlibrary.org/dev/docs/api/search). Records include title, author, subject, first publication year, ISBN when available, copy ID, rack slot, availability, and an Open Library source link. The 200 member profiles are synthetic demo records and do not represent real people.

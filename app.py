@@ -35,7 +35,8 @@ def init_db() -> None:
         );
         CREATE TABLE IF NOT EXISTS books (
           id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
-          isbn TEXT DEFAULT '', price_cents INTEGER NOT NULL DEFAULT 250000
+          isbn TEXT DEFAULT '', price_cents INTEGER NOT NULL DEFAULT 250000,
+          first_publish_year INTEGER, source_key TEXT NOT NULL DEFAULT ''
         );
         CREATE TABLE IF NOT EXISTS copies (
           id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL REFERENCES books(id), code TEXT NOT NULL UNIQUE,
@@ -58,6 +59,9 @@ def init_db() -> None:
         existing_member_columns={r['name'] for r in db.execute('PRAGMA table_info(members)')}
         for column, definition in [('email',"TEXT NOT NULL DEFAULT ''"),('phone',"TEXT NOT NULL DEFAULT ''"),('program',"TEXT NOT NULL DEFAULT ''"),('demo_profile','INTEGER NOT NULL DEFAULT 1')]:
             if column not in existing_member_columns: db.execute(f'ALTER TABLE members ADD COLUMN {column} {definition}')
+        existing_book_columns={r['name'] for r in db.execute('PRAGMA table_info(books)')}
+        if 'first_publish_year' not in existing_book_columns: db.execute('ALTER TABLE books ADD COLUMN first_publish_year INTEGER')
+        if 'source_key' not in existing_book_columns: db.execute("ALTER TABLE books ADD COLUMN source_key TEXT NOT NULL DEFAULT ''")
         if db.execute("SELECT COUNT(*) FROM books").fetchone()[0] == 0:
             books = [
               (101, 'Introduction to Algorithms', 'Cormen, Leiserson et al.', 'Computer science', '', 680000),
@@ -67,7 +71,7 @@ def init_db() -> None:
               (410, 'The Left Hand of Darkness', 'Ursula K. Le Guin', 'Fiction', '', 320000),
               (502, 'Research Methods in Education', 'Louis Cohen', 'Education', '', 540000),
             ]
-            db.executemany("INSERT INTO books VALUES(?,?,?,?,?,?)", books)
+            db.executemany("INSERT INTO books(id,title,author,subject,isbn,price_cents) VALUES(?,?,?,?,?,?)", books)
             members = [(1,'Aarav Sharma','Student',1,0),(2,'Meera Iyer','Faculty',1,0),(3,'Kabir Patel','Public',1,0),(4,'Nisha Rao','Student',1,0),(5,'Ravi Kumar','Student',1,0)]
             db.executemany("INSERT INTO members(id,name,member_type,active,balance_cents) VALUES(?,?,?,?,?)", members)
             copies = [(1,204,'LIB-204-1','DES-02-A1','good',0),(2,101,'LIB-101-2','CS-01-B2','good',0),(3,332,'LIB-332-1','CS-02-A3','good',0),(4,87,'LIB-087-3','SCI-01-C1','good',0),(5,101,'LIB-101-1','CS-01-B1','good',1),(6,410,'LIB-410-1','FIC-03-A1','good',1),(7,502,'LIB-502-1','EDU-02-B1','good',1)]
@@ -102,10 +106,13 @@ def init_db() -> None:
                     if db.execute('SELECT 1 FROM books WHERE title=? AND author=?',(item['title'],item['author'])).fetchone(): continue
                     subject=(item.get('subject') or 'General')
                     price=250000
-                    db.execute('INSERT INTO books(id,title,author,subject,isbn,price_cents) VALUES(?,?,?,?,?,?)',(book_id,item['title'],item['author'],subject,item.get('isbn',''),price))
+                    db.execute('INSERT INTO books(id,title,author,subject,isbn,price_cents,first_publish_year,source_key) VALUES(?,?,?,?,?,?,?,?)',(book_id,item['title'],item['author'],subject,item.get('isbn',''),price,item.get('year'),item.get('source_key','')))
                     rack=''.join(ch for ch in subject.upper() if ch.isalnum())[:3] or 'GEN'
                     code=f'CAT-{book_id:04d}-1'
                     db.execute('INSERT OR IGNORE INTO copies(book_id,code,rack_slot,condition,available) VALUES(?,?,?,?,1)',(book_id,code,f'{rack}-{(book_id//40)+1:02d}-{book_id%40+1:02d}','good'))
+            # Backfill metadata on catalog rows from the saved Open Library snapshot.
+            for item in json.loads(catalogue_path.read_text(encoding='utf-8')):
+                db.execute('UPDATE books SET first_publish_year=COALESCE(first_publish_year,?),source_key=CASE WHEN source_key=\'\' THEN ? ELSE source_key END WHERE title=? AND author=?',(item.get('year'),item.get('source_key',''),item['title'],item['author']))
 
 
 def loan_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -173,7 +180,7 @@ def add_member():
 
 
 def book_dict(row: sqlite3.Row) -> dict[str, Any]:
-    return {'id':row['id'],'title':row['title'],'author':row['author'],'subject':row['subject'],'isbn':row['isbn'],'price_cents':row['price_cents'],'copy_code':row['code'],'rack_slot':row['rack_slot'],'condition':row['condition'],'available':bool(row['available'])}
+    return {'id':row['id'],'title':row['title'],'author':row['author'],'subject':row['subject'],'isbn':row['isbn'],'price_cents':row['price_cents'],'first_publish_year':row['first_publish_year'],'source_key':row['source_key'],'copy_code':row['code'],'rack_slot':row['rack_slot'],'condition':row['condition'],'available':bool(row['available'])}
 
 
 @app.get('/api/books')
@@ -200,7 +207,7 @@ def add_book():
     except (TypeError,ValueError): return jsonify({'error':'price must be a number'}),400
     if price_cents<0 or price_cents>100000000: return jsonify({'error':'price is outside the supported range'}),400
     with connect() as db:
-        cur=db.execute('INSERT INTO books(title,author,subject,isbn,price_cents) VALUES(?,?,?,?,?)',(title,author,subject,str(data.get('isbn','')).strip(),price_cents))
+        cur=db.execute('INSERT INTO books(title,author,subject,isbn,price_cents,first_publish_year) VALUES(?,?,?,?,?,?)',(title,author,subject,str(data.get('isbn','')).strip(),price_cents,data.get('first_publish_year')))
         book_id=cur.lastrowid
         rack=''.join(ch for ch in subject.upper() if ch.isalnum())[:3] or 'GEN'
         first_copy=None
