@@ -25,6 +25,8 @@ The frontend runs at `http://localhost:3000` (Vite uses the next free port if 30
 - `POST /api/members` — add a member profile
 - `GET /api/books?q=...&page=1&limit=50` — search and page through copies
 - `POST /api/books` — add a title and assign copy IDs and rack slots
+- `GET /api/copies/<copy_code>` — trace the copy, rack slot, condition, and loan history
+- `POST /api/copies/<copy_code>/scan` — record a QR/barcode scan in the audit log
 - `POST /api/loans/issue` — issue `{ "copy_code": "LIB-101-1", "member_id": 1 }`
 - `POST /api/loans/<id>/return` — return a copy and calculate its fine
 - `POST /api/assistant/interpret` — safe, read-only request lookup
@@ -36,4 +38,4 @@ Issue checks follow member-type loan periods and limits, overdue status, and the
 
 Seed records are demonstration data. Member and book list/add flows are connected. Staff authentication, outbound reminders, phone calls, photo-based damage review, and live AI tool calling are not connected yet.
 
-The 500 reference records were downloaded into `seed_catalog.json` from the [Open Library Search API](https://openlibrary.org/dev/docs/api/search). Records include title, author, subject, first publication year, ISBN when available, copy ID, rack slot, availability, and an Open Library source link. The 200 member profiles are synthetic demo records and do not represent real people.
+The 500 reference records were downloaded into `seed_catalog.json` from the [Open Library Search API](https://openlibrary.org/dev/docs/api/search). Records include title, author, subject, first publication year, ISBN when available, copy ID, rack slot, availability, and an Open Library source link. The 200 member profiles are synthetic demo records and do not represent real people. The scan dialog uses the browser `BarcodeDetector` API when available and always includes manual copy ID lookup as a fallback.

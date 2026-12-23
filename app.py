@@ -220,6 +220,28 @@ def add_book():
         return jsonify({'id':book_id,'title':title,'author':author,'subject':subject,'copies':copies,'copy_code':first_copy[0],'rack_slot':first_copy[1]}),201
 
 
+@app.get('/api/copies/<path:code>')
+def get_copy(code: str):
+    code=code.strip().upper()
+    with connect() as db:
+        row=db.execute('SELECT b.*,c.code,c.rack_slot,c.condition,c.available FROM copies c JOIN books b ON b.id=c.book_id WHERE c.code=?',(code,)).fetchone()
+        if not row: return jsonify({'error':f'No copy found for {code}'}),404
+        copy=book_dict(row)
+        history=db.execute("SELECT l.id,l.issued_on,l.due_on,l.returned_on,l.fine_cents,m.name AS member FROM loans l JOIN members m ON m.id=l.member_id WHERE l.copy_id=? ORDER BY l.id DESC LIMIT 10",(row['id'],)).fetchall()
+        copy['history']=[dict(item) for item in history]
+        return jsonify(copy)
+
+
+@app.post('/api/copies/<path:code>/scan')
+def record_copy_scan(code: str):
+    code=code.strip().upper()
+    with connect() as db:
+        row=db.execute('SELECT c.id,b.title FROM copies c JOIN books b ON b.id=c.book_id WHERE c.code=?',(code,)).fetchone()
+        if not row: return jsonify({'error':f'No copy found for {code}'}),404
+        db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)',('scan',f'Scanned {code} · {row["title"]}'))
+        return jsonify({'scanned':True,'copy_id':row['id'],'copy_code':code,'title':row['title']})
+
+
 def fine_for_late_days(late_days: int, price_cents: int, member_type: str, waiting_days: int = 0) -> dict[str, Any]:
     """late_days means open late days; two are free before fine bands apply."""
     chargeable = max(0, late_days - 2)
