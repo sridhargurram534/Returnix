@@ -1,0 +1,6 @@
+{
+  "name": "ShelfSense AI",
+  "description": "Library circulation workspace for catalog search, issue and return, fine rules, and member records.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
