@@ -4,18 +4,29 @@ from __future__ import annotations
 import os
 import json
 import sqlite3
+import base64
+import hashlib
+import html
+import mimetypes
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from flask import Flask, jsonify, request
+from flask import Flask, Response, jsonify, request, send_file
 from flask_cors import CORS
+from werkzeug.utils import secure_filename
 
 ROOT = Path(__file__).resolve().parent
 DB_PATH = Path(os.environ.get("SHELF_DB", ROOT / "instance" / "shelfsense.db"))
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 app = Flask(__name__)
+app.config['MAX_CONTENT_LENGTH'] = 10 * 1024 * 1024
 CORS(app, resources={r"/api/*": {"origins": "*"}})
+ALLOWED_IMAGE_TYPES = {'image/jpeg', 'image/png', 'image/webp'}
 
 
 def connect() -> sqlite3.Connection:
@@ -31,7 +42,8 @@ def init_db() -> None:
         CREATE TABLE IF NOT EXISTS members (
           id INTEGER PRIMARY KEY, name TEXT NOT NULL, member_type TEXT NOT NULL CHECK(member_type IN ('Student','Faculty','Public')),
           active INTEGER NOT NULL DEFAULT 1, balance_cents INTEGER NOT NULL DEFAULT 0,
-          email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', program TEXT NOT NULL DEFAULT '', demo_profile INTEGER NOT NULL DEFAULT 1
+          email TEXT NOT NULL DEFAULT '', phone TEXT NOT NULL DEFAULT '', program TEXT NOT NULL DEFAULT '', demo_profile INTEGER NOT NULL DEFAULT 1,
+          email_reminders_enabled INTEGER NOT NULL DEFAULT 0, sms_reminders_enabled INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS books (
           id INTEGER PRIMARY KEY, title TEXT NOT NULL, author TEXT NOT NULL, subject TEXT NOT NULL DEFAULT '',
@@ -53,12 +65,32 @@ def init_db() -> None:
         );
         CREATE TABLE IF NOT EXISTS holidays (day TEXT PRIMARY KEY, label TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS waitlist (id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL REFERENCES books(id), member_id INTEGER NOT NULL REFERENCES members(id), created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(book_id,member_id));
+        CREATE TABLE IF NOT EXISTS return_inspections (
+          id INTEGER PRIMARY KEY, loan_id INTEGER NOT NULL REFERENCES loans(id), copy_id INTEGER NOT NULL REFERENCES copies(id),
+          member_id INTEGER NOT NULL REFERENCES members(id), image_name TEXT NOT NULL, image_mime TEXT NOT NULL,
+          image_size INTEGER NOT NULL, image_sha256 TEXT NOT NULL, storage_backend TEXT NOT NULL, storage_key TEXT NOT NULL,
+          provider TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'needs_review',
+          damage_type TEXT NOT NULL DEFAULT 'unknown', damage_percent REAL NOT NULL DEFAULT 0,
+          confidence REAL NOT NULL DEFAULT 0, summary TEXT NOT NULL DEFAULT '', analysis_error TEXT NOT NULL DEFAULT '',
+          approved_damage_percent REAL, approved_fine_cents INTEGER NOT NULL DEFAULT 0,
+          reviewed_at TEXT, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS reminder_log (
+          id INTEGER PRIMARY KEY, loan_id INTEGER NOT NULL REFERENCES loans(id), member_id INTEGER NOT NULL REFERENCES members(id),
+          channel TEXT NOT NULL CHECK(channel IN ('email','sms')), kind TEXT NOT NULL, reminder_date TEXT NOT NULL,
+          status TEXT NOT NULL, provider_message_id TEXT NOT NULL DEFAULT '', error TEXT NOT NULL DEFAULT '',
+          created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(loan_id,channel,kind,reminder_date)
+        );
         CREATE INDEX IF NOT EXISTS idx_loans_status_due ON loans(status,due_on);
         CREATE INDEX IF NOT EXISTS idx_books_title ON books(title);
+        CREATE INDEX IF NOT EXISTS idx_inspections_loan ON return_inspections(loan_id,created_at);
+        CREATE INDEX IF NOT EXISTS idx_reminder_log_created ON reminder_log(created_at);
         """)
         existing_member_columns={r['name'] for r in db.execute('PRAGMA table_info(members)')}
         for column, definition in [('email',"TEXT NOT NULL DEFAULT ''"),('phone',"TEXT NOT NULL DEFAULT ''"),('program',"TEXT NOT NULL DEFAULT ''"),('demo_profile','INTEGER NOT NULL DEFAULT 1')]:
             if column not in existing_member_columns: db.execute(f'ALTER TABLE members ADD COLUMN {column} {definition}')
+        for column in ('email_reminders_enabled', 'sms_reminders_enabled'):
+            if column not in existing_member_columns: db.execute(f'ALTER TABLE members ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0')
         existing_book_columns={r['name'] for r in db.execute('PRAGMA table_info(books)')}
         if 'first_publish_year' not in existing_book_columns: db.execute('ALTER TABLE books ADD COLUMN first_publish_year INTEGER')
         if 'source_key' not in existing_book_columns: db.execute("ALTER TABLE books ADD COLUMN source_key TEXT NOT NULL DEFAULT ''")
@@ -119,11 +151,11 @@ def loan_dict(row: sqlite3.Row) -> dict[str, Any]:
     due = date.fromisoformat(row['due_on'])
     today = date.today()
     status = 'Returned' if row['returned_on'] else ('Due today' if due == today else ('Overdue' if due < today else 'On loan'))
-    return {'id': row['id'], 'title': row['title'], 'author': row['author'], 'member': row['member'], 'due': 'Returned' if row['returned_on'] else ('Today' if due == today else (f"{(due-today).days} days overdue" if due < today else due.strftime('%b %d, %Y'))), 'due_on': row['due_on'], 'state': status, 'tone': {'Due today':'amber','Overdue':'red','Returned':'green','On loan':'blue'}[status], 'code': row['code'], 'fine_cents': row['fine_cents']}
+    return {'id': row['id'], 'title': row['title'], 'author': row['author'], 'member': row['member'], 'due': 'Returned' if row['returned_on'] else ('Today' if due == today else (f"{(due-today).days} days overdue" if due < today else due.strftime('%b %d, %Y'))), 'due_on': row['due_on'], 'state': status, 'tone': {'Due today':'amber','Overdue':'red','Returned':'green','On loan':'blue'}[status], 'code': row['code'], 'price_cents': row['price_cents'], 'fine_cents': row['fine_cents']}
 
 
 def select_loans(db: sqlite3.Connection, q: str = '', status: str = '') -> list[dict[str, Any]]:
-    sql = """SELECT l.*,b.title,b.author,c.code,m.name AS member FROM loans l
+    sql = """SELECT l.*,b.title,b.author,b.price_cents,c.code,m.name AS member FROM loans l
       JOIN copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id JOIN members m ON m.id=l.member_id
       WHERE 1=1"""
     params: list[Any] = []
@@ -135,9 +167,177 @@ def select_loans(db: sqlite3.Connection, q: str = '', status: str = '') -> list[
     return [row for row in rows if not status or row['state'] == status]
 
 
+def save_inspection_image(loan_id: int, filename: str, mime_type: str, image_bytes: bytes) -> tuple[str, str]:
+    safe_name = secure_filename(filename) or 'return-photo'
+    suffix = Path(safe_name).suffix.lower()
+    if suffix not in {'.jpg', '.jpeg', '.png', '.webp'}:
+        suffix = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp'}[mime_type]
+    object_key = f'loans/{loan_id}/{uuid.uuid4().hex}{suffix}'
+    supabase_url = os.environ.get('SUPABASE_URL', '').rstrip('/')
+    service_key = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
+    if supabase_url and service_key:
+        bucket = os.environ.get('SUPABASE_STORAGE_BUCKET', 'return-inspections').strip('/')
+        encoded_key = urllib.parse.quote(object_key, safe='/')
+        url = f'{supabase_url}/storage/v1/object/{urllib.parse.quote(bucket)}/{encoded_key}'
+        req = urllib.request.Request(url, data=image_bytes, method='POST', headers={
+            'Authorization': f'Bearer {service_key}', 'apikey': service_key,
+            'Content-Type': mime_type, 'x-upsert': 'false',
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=30) as response:
+                if response.status not in (200, 201): raise RuntimeError('Supabase Storage rejected the image upload')
+            return 'supabase', f'{bucket}/{object_key}'
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(300).decode('utf-8', errors='replace')
+            raise RuntimeError(f'Supabase Storage upload failed ({exc.code}): {detail}') from exc
+    photo_dir = ROOT / 'instance' / 'return_photos' / f'loan-{loan_id}'
+    photo_dir.mkdir(parents=True, exist_ok=True)
+    local_path = photo_dir / object_key.rsplit('/', 1)[-1]
+    local_path.write_bytes(image_bytes)
+    return 'local', str(local_path.relative_to(ROOT))
+
+
+def inspect_damage(image_bytes: bytes, mime_type: str, price_cents: int) -> dict[str, Any]:
+    api_key = os.environ.get('OPENAI_API_KEY', '').strip()
+    if not api_key:
+        return {'status': 'needs_review', 'provider': '', 'model': '', 'damage_type': 'unknown', 'damage_percent': 0.0, 'confidence': 0.0, 'summary': '', 'analysis_error': 'OpenAI vision is not configured. The photo is saved for staff review.'}
+    model = os.environ.get('OPENAI_VISION_MODEL', 'gpt-4o-mini').strip()
+    data_url = f'data:{mime_type};base64,{base64.b64encode(image_bytes).decode("ascii")}'
+    prompt = (
+        'Inspect this book-return photo for physical damage to the book only. Ignore ordinary shelf wear. '
+        'Estimate the damaged share of the replacement value from 0 to 100. Do not claim certainty from a partial photo. '
+        'Return JSON only with keys damage_type (none, cover, water, pages, binding, other, unknown), '
+        'damage_percent (number 0-100), confidence (number 0-1), and summary (one short evidence-based sentence). '
+        f'The book reference price is {price_cents / 100:.2f}; do not calculate a currency fine.'
+    )
+    payload = {'model': model, 'messages': [{'role': 'user', 'content': [
+        {'type': 'text', 'text': prompt}, {'type': 'image_url', 'image_url': {'url': data_url, 'detail': 'high'}},
+    ]}], 'response_format': {'type': 'json_object'}, 'temperature': 0}
+    req = urllib.request.Request('https://api.openai.com/v1/chat/completions', data=json.dumps(payload).encode('utf-8'), method='POST', headers={
+        'Authorization': f'Bearer {api_key}', 'Content-Type': 'application/json',
+    })
+    try:
+        with urllib.request.urlopen(req, timeout=60) as response:
+            body = json.loads(response.read().decode('utf-8'))
+        result = json.loads(body['choices'][0]['message']['content'])
+        percent = max(0.0, min(100.0, float(result.get('damage_percent', 0))))
+        confidence = max(0.0, min(1.0, float(result.get('confidence', 0))))
+        damage_type = str(result.get('damage_type', 'unknown')).lower()
+        if damage_type not in {'none', 'cover', 'water', 'pages', 'binding', 'other', 'unknown'}: damage_type = 'unknown'
+        return {'status': 'needs_review', 'provider': 'openai', 'model': model, 'damage_type': damage_type,
+                'damage_percent': round(percent, 1), 'confidence': round(confidence, 3),
+                'summary': str(result.get('summary', 'Review the image and adjust the estimate if needed.'))[:500], 'analysis_error': ''}
+    except (urllib.error.URLError, urllib.error.HTTPError, KeyError, TypeError, ValueError, json.JSONDecodeError) as exc:
+        return {'status': 'needs_review', 'provider': 'openai', 'model': model, 'damage_type': 'unknown',
+                'damage_percent': 0.0, 'confidence': 0.0, 'summary': '',
+                'analysis_error': f'Vision analysis did not finish ({type(exc).__name__}). Review the photo manually.'}
+
+
+def reminder_kind(due_on: str, today: date) -> str | None:
+    due = date.fromisoformat(due_on)
+    if due == today + timedelta(days=2): return 'due_in_2_days'
+    if due == today: return 'due_today'
+    if due < today: return 'overdue_daily'
+    return None
+
+
+def reminder_providers() -> dict[str, bool]:
+    return {
+        'email': bool(os.environ.get('RESEND_API_KEY') and os.environ.get('REMINDER_FROM_EMAIL')),
+        'sms': bool(os.environ.get('TWILIO_ACCOUNT_SID') and os.environ.get('TWILIO_AUTH_TOKEN') and (os.environ.get('TWILIO_FROM_NUMBER') or os.environ.get('TWILIO_MESSAGING_SERVICE_SID'))),
+    }
+
+
+def reminder_candidates(db: sqlite3.Connection, today: date) -> list[dict[str, Any]]:
+    rows = db.execute("""SELECT l.id AS loan_id,l.due_on,c.code,b.title,m.id AS member_id,m.name,m.email,m.phone,
+      m.email_reminders_enabled,m.sms_reminders_enabled,m.demo_profile
+      FROM loans l JOIN copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id JOIN members m ON m.id=l.member_id
+      WHERE l.returned_on IS NULL ORDER BY l.due_on,l.id""").fetchall()
+    result = []
+    for row in rows:
+        kind = reminder_kind(row['due_on'], today)
+        if not kind or row['demo_profile']: continue
+        for channel, enabled, destination in (
+            ('email', row['email_reminders_enabled'], row['email']),
+            ('sms', row['sms_reminders_enabled'], row['phone']),
+        ):
+            if enabled and str(destination or '').strip():
+                result.append({'loan_id': row['loan_id'], 'member_id': row['member_id'], 'member': row['name'],
+                               'book': row['title'], 'code': row['code'], 'due_on': row['due_on'],
+                               'channel': channel, 'kind': kind, 'reminder_date': today.isoformat(), 'destination': destination})
+    return result
+
+
+def send_reminder(candidate: dict[str, Any]) -> str:
+    name = html.escape(str(candidate['member']))
+    book = html.escape(str(candidate['book']))
+    code = html.escape(str(candidate['code']))
+    due_on = html.escape(str(candidate['due_on']))
+    kind = candidate['kind']
+    subject = {'due_in_2_days': f'Library reminder: {candidate["book"]} due in 2 days', 'due_today': f'Library reminder: {candidate["book"]} is due today', 'overdue_daily': f'Library reminder: {candidate["book"]} is overdue'}[kind]
+    detail = {'due_in_2_days': f'is due in two days, on {due_on}', 'due_today': f'is due today, {due_on}', 'overdue_daily': f'was due on {due_on}'}[kind]
+    message = f'Hello {candidate["member"]}, your copy {candidate["code"]} of {candidate["book"]} {detail}. Please contact the library if you need help.'
+    if candidate['channel'] == 'email':
+        payload = {'from': os.environ['REMINDER_FROM_EMAIL'], 'to': [candidate['destination']], 'subject': subject,
+                   'html': f'<p>Hello {name},</p><p>Your copy <strong>{code}</strong> of <em>{book}</em> {html.escape(detail)}.</p><p>Please contact the library if you need help.</p>'}
+        req = urllib.request.Request('https://api.resend.com/emails', data=json.dumps(payload).encode('utf-8'), method='POST', headers={
+            'Authorization': f'Bearer {os.environ["RESEND_API_KEY"]}', 'Content-Type': 'application/json',
+            'Idempotency-Key': f'shelfsense/{candidate["loan_id"]}/{kind}/{candidate["reminder_date"]}',
+        })
+        with urllib.request.urlopen(req, timeout=20) as response: result = json.loads(response.read().decode('utf-8') or '{}')
+        return str(result.get('id', 'accepted'))
+    account = os.environ['TWILIO_ACCOUNT_SID']
+    auth = base64.b64encode(f'{account}:{os.environ["TWILIO_AUTH_TOKEN"]}'.encode('utf-8')).decode('ascii')
+    form = {'To': candidate['destination'], 'Body': message}
+    if os.environ.get('TWILIO_MESSAGING_SERVICE_SID'): form['MessagingServiceSid'] = os.environ['TWILIO_MESSAGING_SERVICE_SID']
+    else: form['From'] = os.environ['TWILIO_FROM_NUMBER']
+    url = f'https://api.twilio.com/2010-04-01/Accounts/{urllib.parse.quote(account)}/Messages.json'
+    req = urllib.request.Request(url, data=urllib.parse.urlencode(form).encode('utf-8'), method='POST', headers={
+        'Authorization': f'Basic {auth}', 'Content-Type': 'application/x-www-form-urlencoded',
+    })
+    with urllib.request.urlopen(req, timeout=20) as response: result = json.loads(response.read().decode('utf-8') or '{}')
+    return str(result.get('sid', 'accepted'))
+
+
+def dispatch_due_reminders() -> dict[str, Any]:
+    providers = reminder_providers()
+    sent = skipped = failed = blocked = 0
+    today = date.today()
+    with connect() as db:
+        candidates = reminder_candidates(db, today)
+        for item in candidates:
+            if not providers[item['channel']]:
+                blocked += 1
+                continue
+            previous = db.execute('SELECT id,status FROM reminder_log WHERE loan_id=? AND channel=? AND kind=? AND reminder_date=?',
+                                  (item['loan_id'],item['channel'],item['kind'],item['reminder_date'])).fetchone()
+            if previous and previous['status'] == 'sent':
+                skipped += 1
+                continue
+            try:
+                provider_id = send_reminder(item)
+                if previous:
+                    db.execute("UPDATE reminder_log SET status='sent',provider_message_id=?,error='',created_at=CURRENT_TIMESTAMP WHERE id=?", (provider_id,previous['id']))
+                else:
+                    db.execute("INSERT INTO reminder_log(loan_id,member_id,channel,kind,reminder_date,status,provider_message_id) VALUES(?,?,?,?,?,'sent',?)",
+                               (item['loan_id'],item['member_id'],item['channel'],item['kind'],item['reminder_date'],provider_id))
+                sent += 1
+            except Exception as exc:
+                error = f'{type(exc).__name__}: {str(exc)[:400]}'
+                if previous:
+                    db.execute("UPDATE reminder_log SET status='failed',error=?,created_at=CURRENT_TIMESTAMP WHERE id=?", (error,previous['id']))
+                else:
+                    db.execute("INSERT INTO reminder_log(loan_id,member_id,channel,kind,reminder_date,status,error) VALUES(?,?,?,?,?,'failed',?)",
+                               (item['loan_id'],item['member_id'],item['channel'],item['kind'],item['reminder_date'],error))
+                failed += 1
+        return {'date': today.isoformat(), 'eligible': len(candidates), 'sent': sent, 'skipped': skipped, 'failed': failed,
+                'blocked_by_configuration': blocked, 'providers': providers}
+
+
 @app.get('/api/health')
 def health():
-    return jsonify({'status': 'ok', 'service': 'ShelfSense', 'database': 'SQLite'})
+    storage = 'Supabase Storage' if os.environ.get('SUPABASE_URL') and os.environ.get('SUPABASE_SERVICE_ROLE_KEY') else 'local files'
+    return jsonify({'status': 'ok', 'service': 'ShelfSense', 'database': 'SQLite', 'image_storage': storage, 'vision': 'OpenAI' if os.environ.get('OPENAI_API_KEY') else 'manual review'})
 
 
 @app.get('/api/dashboard')
@@ -163,7 +363,7 @@ def members():
         q=request.args.get('q','').strip()
         page=max(1,request.args.get('page',1,type=int)); limit=min(100,max(1,request.args.get('limit',50,type=int)))
         count=db.execute("SELECT COUNT(*) FROM members WHERE active=1 AND (?='' OR name LIKE ? OR email LIKE ? OR program LIKE ?)",(q,f'%{q}%',f'%{q}%',f'%{q}%')).fetchone()[0]
-        rows=db.execute("SELECT id,name,member_type,balance_cents,email,phone,program,demo_profile FROM members WHERE active=1 AND (?='' OR name LIKE ? OR email LIKE ? OR program LIKE ?) ORDER BY name LIMIT ? OFFSET ?",(q,f'%{q}%',f'%{q}%',f'%{q}%',limit,(page-1)*limit)).fetchall()
+        rows=db.execute("SELECT id,name,member_type,balance_cents,email,phone,program,demo_profile,email_reminders_enabled,sms_reminders_enabled FROM members WHERE active=1 AND (?='' OR name LIKE ? OR email LIKE ? OR program LIKE ?) ORDER BY name LIMIT ? OFFSET ?",(q,f'%{q}%',f'%{q}%',f'%{q}%',limit,(page-1)*limit)).fetchall()
         return jsonify({'members':[dict(row) for row in rows], 'total':count,'page':page,'pages':max(1,(count+limit-1)//limit)})
 
 
@@ -174,9 +374,29 @@ def add_member():
     if not name: return jsonify({'error':'Member name is required'}),400
     if member_type not in ('Student','Faculty','Public'): return jsonify({'error':'Choose Student, Faculty, or Public'}),400
     with connect() as db:
-        cur=db.execute('INSERT INTO members(name,member_type,email,phone,program,demo_profile) VALUES(?,?,?,?,?,0)',(name,member_type,str(data.get('email','')).strip(),str(data.get('phone','')).strip(),program))
+        email_opt_in = 0 if data.get('demo_profile') else int(bool(data.get('email_reminders_enabled')))
+        sms_opt_in = 0 if data.get('demo_profile') else int(bool(data.get('sms_reminders_enabled')))
+        cur=db.execute('INSERT INTO members(name,member_type,email,phone,program,demo_profile,email_reminders_enabled,sms_reminders_enabled) VALUES(?,?,?,?,?,0,?,?)',(name,member_type,str(data.get('email','')).strip(),str(data.get('phone','')).strip(),program,email_opt_in,sms_opt_in))
         db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)',('add_member',f'Added {name} · {member_type}'))
-        return jsonify({'id':cur.lastrowid,'name':name,'member_type':member_type,'program':program}),201
+        return jsonify({'id':cur.lastrowid,'name':name,'member_type':member_type,'program':program,'email_reminders_enabled':bool(email_opt_in),'sms_reminders_enabled':bool(sms_opt_in)}),201
+
+
+@app.patch('/api/members/<int:member_id>/reminders')
+def update_member_reminders(member_id: int):
+    data = request.get_json(silent=True) or {}
+    if 'email_reminders_enabled' not in data and 'sms_reminders_enabled' not in data:
+        return jsonify({'error': 'Choose an email or SMS reminder preference to update'}), 400
+    with connect() as db:
+        member = db.execute('SELECT id,demo_profile FROM members WHERE id=? AND active=1', (member_id,)).fetchone()
+        if not member: return jsonify({'error': 'Active member was not found'}), 404
+        if member['demo_profile']:
+            return jsonify({'error': 'Synthetic demo profiles cannot receive reminders. Add a real member profile first.'}), 409
+        current = db.execute('SELECT email_reminders_enabled,sms_reminders_enabled FROM members WHERE id=?', (member_id,)).fetchone()
+        email_enabled = int(bool(data.get('email_reminders_enabled', current['email_reminders_enabled'])))
+        sms_enabled = int(bool(data.get('sms_reminders_enabled', current['sms_reminders_enabled'])))
+        db.execute('UPDATE members SET email_reminders_enabled=?,sms_reminders_enabled=? WHERE id=?', (email_enabled,sms_enabled,member_id))
+        db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)', ('reminder_consent', f'Updated reminder consent for member #{member_id}'))
+        return jsonify({'member_id': member_id, 'email_reminders_enabled': bool(email_enabled), 'sms_reminders_enabled': bool(sms_enabled)})
 
 
 def book_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -242,6 +462,98 @@ def record_copy_scan(code: str):
         return jsonify({'scanned':True,'copy_id':row['id'],'copy_code':code,'title':row['title']})
 
 
+@app.post('/api/loans/<int:loan_id>/inspection')
+def create_return_inspection(loan_id: int):
+    upload = request.files.get('image')
+    if not upload: return jsonify({'error': 'Choose a return photo first'}), 400
+    mime_type = str(upload.mimetype or '').lower()
+    if mime_type not in ALLOWED_IMAGE_TYPES: return jsonify({'error': 'Upload a JPEG, PNG, or WebP image'}), 415
+    image_bytes = upload.stream.read(app.config['MAX_CONTENT_LENGTH'] + 1)
+    if not image_bytes: return jsonify({'error': 'The selected image is empty'}), 400
+    if len(image_bytes) > app.config['MAX_CONTENT_LENGTH']: return jsonify({'error': 'Return photos must be 10 MB or smaller'}), 413
+    valid_signature = ((mime_type == 'image/jpeg' and image_bytes.startswith(b'\xff\xd8\xff')) or
+                       (mime_type == 'image/png' and image_bytes.startswith(b'\x89PNG\r\n\x1a\n')) or
+                       (mime_type == 'image/webp' and image_bytes.startswith(b'RIFF') and image_bytes[8:12] == b'WEBP'))
+    if not valid_signature: return jsonify({'error': 'The uploaded file does not match its image type'}), 415
+    with connect() as db:
+        loan = db.execute("SELECT l.id,l.copy_id,l.member_id,l.returned_on,b.price_cents FROM loans l JOIN copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id WHERE l.id=?", (loan_id,)).fetchone()
+        if not loan: return jsonify({'error': 'Loan not found'}), 404
+        if loan['returned_on']: return jsonify({'error': 'This loan has already been returned'}), 409
+        try:
+            storage_backend, storage_key = save_inspection_image(loan_id, upload.filename or 'return-photo', mime_type, image_bytes)
+        except Exception as exc:
+            return jsonify({'error': f'Image storage failed: {str(exc)[:300]}'}), 502
+        result = inspect_damage(image_bytes, mime_type, loan['price_cents'])
+        recommended = min(loan['price_cents'], round(loan['price_cents'] * result['damage_percent'] / 100))
+        cur = db.execute("""INSERT INTO return_inspections(loan_id,copy_id,member_id,image_name,image_mime,image_size,image_sha256,
+          storage_backend,storage_key,provider,model,status,damage_type,damage_percent,confidence,summary,analysis_error,approved_fine_cents)
+          VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0)""", (loan_id,loan['copy_id'],loan['member_id'],secure_filename(upload.filename or 'return-photo'),mime_type,
+          len(image_bytes),hashlib.sha256(image_bytes).hexdigest(),storage_backend,storage_key,result['provider'],result['model'],result['status'],
+          result['damage_type'],result['damage_percent'],result['confidence'],result['summary'],result['analysis_error']))
+        db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)', ('return_photo', f'Uploaded return inspection for loan #{loan_id}'))
+        return jsonify({'id': cur.lastrowid, **result, 'recommended_fine_cents': recommended,
+                        'image_url': f'/api/inspections/{cur.lastrowid}/image', 'image_size': len(image_bytes)}), 201
+
+
+@app.get('/api/inspections/<int:inspection_id>/image')
+def get_inspection_image(inspection_id: int):
+    with connect() as db:
+        inspection = db.execute('SELECT storage_backend,storage_key,image_mime FROM return_inspections WHERE id=?', (inspection_id,)).fetchone()
+    if not inspection: return jsonify({'error': 'Return inspection was not found'}), 404
+    if inspection['storage_backend'] == 'local':
+        image_path = (ROOT / inspection['storage_key']).resolve()
+        try: image_path.relative_to((ROOT / 'instance' / 'return_photos').resolve())
+        except ValueError: return jsonify({'error': 'Invalid stored image path'}), 500
+        if not image_path.exists(): return jsonify({'error': 'Stored image is missing'}), 404
+        return send_file(image_path, mimetype=inspection['image_mime'], max_age=0)
+    supabase_url = os.environ.get('SUPABASE_URL', '').rstrip('/')
+    service_key = os.environ.get('SUPABASE_SERVICE_ROLE_KEY', '')
+    if not supabase_url or not service_key: return jsonify({'error': 'Supabase Storage credentials are not configured'}), 503
+    bucket, _, object_key = inspection['storage_key'].partition('/')
+    url = f'{supabase_url}/storage/v1/object/authenticated/{urllib.parse.quote(bucket)}/{urllib.parse.quote(object_key, safe="/")}'
+    req = urllib.request.Request(url, headers={'Authorization': f'Bearer {service_key}', 'apikey': service_key})
+    try:
+        with urllib.request.urlopen(req, timeout=20) as response:
+            return Response(response.read(), mimetype=inspection['image_mime'], headers={'Cache-Control': 'private, no-store'})
+    except urllib.error.HTTPError as exc:
+        return jsonify({'error': f'Could not read return photo ({exc.code})'}), 502
+
+
+@app.post('/api/inspections/<int:inspection_id>/review')
+def review_return_inspection(inspection_id: int):
+    data = request.get_json(silent=True) or {}
+    approved = bool(data.get('approve'))
+    try: damage_percent = max(0.0, min(100.0, float(data.get('damage_percent', 0))))
+    except (TypeError, ValueError): return jsonify({'error': 'damage_percent must be a number from 0 to 100'}), 400
+    with connect() as db:
+        inspection = db.execute("SELECT i.*,b.price_cents FROM return_inspections i JOIN copies c ON c.id=i.copy_id JOIN books b ON b.id=c.book_id WHERE i.id=?", (inspection_id,)).fetchone()
+        if not inspection: return jsonify({'error': 'Return inspection was not found'}), 404
+        if db.execute('SELECT returned_on FROM loans WHERE id=?', (inspection['loan_id'],)).fetchone()['returned_on']:
+            return jsonify({'error': 'This loan has already been returned'}), 409
+        fine = min(inspection['price_cents'], round(inspection['price_cents'] * damage_percent / 100)) if approved else 0
+        status = 'approved' if approved else 'rejected'
+        db.execute('UPDATE return_inspections SET status=?,approved_damage_percent=?,approved_fine_cents=?,reviewed_at=CURRENT_TIMESTAMP WHERE id=?',
+                   (status, damage_percent if approved else 0, fine, inspection_id))
+        db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)', ('damage_review', f'{status.title()} damage estimate for loan #{inspection["loan_id"]} at {damage_percent if approved else 0:g}%'))
+        return jsonify({'id': inspection_id, 'loan_id': inspection['loan_id'], 'status': status,
+                        'approved_damage_percent': damage_percent if approved else 0, 'damage_fine_cents': fine})
+
+
+@app.get('/api/reminders/overview')
+def reminder_overview():
+    today = date.today()
+    with connect() as db:
+        providers = reminder_providers()
+        candidates = reminder_candidates(db, today)
+        opted_in = db.execute('SELECT SUM(email_reminders_enabled),SUM(sms_reminders_enabled) FROM members WHERE active=1 AND demo_profile=0').fetchone()
+        recent = db.execute("SELECT r.id,r.channel,r.kind,r.status,r.created_at,m.name,l.due_on,b.title,c.code FROM reminder_log r JOIN members m ON m.id=r.member_id JOIN loans l ON l.id=r.loan_id JOIN copies c ON c.id=l.copy_id JOIN books b ON b.id=c.book_id ORDER BY r.id DESC LIMIT 20").fetchall()
+        return jsonify({'schedule': ['two days before due date', 'on due date', 'daily while overdue'],
+                        'providers': providers, 'opted_in': {'email': opted_in[0] or 0, 'sms': opted_in[1] or 0},
+                        'eligible_now': len(candidates),
+                        'preview': [{k:item[k] for k in ('loan_id','member','book','code','due_on','channel','kind')} for item in candidates[:50]],
+                        'recent': [dict(row) for row in recent]})
+
+
 def fine_for_late_days(late_days: int, price_cents: int, member_type: str, waiting_days: int = 0) -> dict[str, Any]:
     """late_days means open late days; two are free before fine bands apply."""
     chargeable = max(0, late_days - 2)
@@ -290,7 +602,18 @@ def return_loan(loan_id: int):
         holidays={row['day'] for row in db.execute('SELECT day FROM holidays').fetchall()}
         late_open_days=sum(1 for offset in range(1,max(1,(returned-due).days+1)) if (due+timedelta(days=offset)).weekday()!=6 and (due+timedelta(days=offset)).isoformat() not in holidays)
         result=fine_for_late_days(late_open_days,loan['price_cents'],loan['member_type'])
-        if data.get('confirm_damage'):
+        inspection_id = data.get('inspection_id')
+        if inspection_id:
+            inspection=db.execute('SELECT id,loan_id,status,approved_damage_percent,approved_fine_cents FROM return_inspections WHERE id=?',(inspection_id,)).fetchone()
+            if not inspection or inspection['loan_id'] != loan_id: return jsonify({'error':'Approved return inspection was not found for this loan'}),404
+            if inspection['status'] != 'approved': return jsonify({'error':'A staff-approved damage inspection is required before applying a damage fine'}),409
+            damage_cents=inspection['approved_fine_cents']
+            result['damage_percent']=inspection['approved_damage_percent']
+            result['damage_cents']=damage_cents
+            result['damage_type']='photo inspection'
+            result['inspection_id']=inspection['id']
+            result['fine_cents']=min(loan['price_cents'],result['fine_cents']+damage_cents)
+        elif data.get('confirm_damage'):
             damage=data.get('damage','minor')
             if damage not in ('minor','major'): return jsonify({'error':'damage must be minor or major'}),400
             result['damage_cents']=round(loan['price_cents']*(.2 if damage=='minor' else .6)); result['damage']=damage
@@ -299,7 +622,7 @@ def return_loan(loan_id: int):
         db.execute('UPDATE copies SET available=1 WHERE id=?',(loan['copy_id'],))
         if result['fine_cents']: db.execute('UPDATE members SET balance_cents=balance_cents+? WHERE id=?',(result['fine_cents'],loan['member_id']))
         db.execute('INSERT INTO audit_log(action,details) VALUES(?,?)',('return',f"Returned {loan['code']} · {loan['member']} · fine ₹{result['fine_cents']/100:.2f}"))
-        return jsonify({'loan_id':loan_id,'copy_code':loan['code'],'member':loan['member'],'returned_on':returned.isoformat(),'fine':result,'approval_required':bool(data.get('confirm_damage'))})
+        return jsonify({'loan_id':loan_id,'copy_code':loan['code'],'member':loan['member'],'returned_on':returned.isoformat(),'fine':result,'approval_required':bool(data.get('confirm_damage') or inspection_id)})
 
 
 @app.post('/api/assistant/interpret')
